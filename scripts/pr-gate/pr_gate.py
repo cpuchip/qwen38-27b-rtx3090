@@ -18,6 +18,15 @@ CONFIG_TOKENS = re.compile(r"(k=\d|CTX=|MAX_LEN|3090|4090|5060|WSL2|native|n=\d|
 NUMBER_LINE = re.compile(r"(\d+(\.\d+)?\s*(tok/s|%|ms|s\b|GiB|GB|x\b))")
 HW_WORDS = re.compile(r"(fp8|e4m3|sm89|sm90|sm86|capability|cuda\s*graph|flashinfer)", re.I)
 GUARD_WORDS = re.compile(r"(get_device_capability|SKIP|skip\(|pytest\.skip|by design)", re.I)
+# A KV-cache dtype named as a quoted string ("fp8", 'fp8_e4m3') or a launcher knob whose name holds FP8
+# (FA2_FP8KV) is configuration, not a hardware need: bench/test_kv_cache_seat_budget.py runs on CPU, names "fp8"
+# as one of the dtypes it sizes pages for, and sets FA2_FP8KV="0".
+KV_DTYPE_STRING = re.compile(r"([\"'])fp8(_e4m3|_e5m2)?\1|\b(?=[A-Z0-9_]*_)[A-Z0-9_]*FP8[A-Z0-9_]*\b")
+
+
+def needs_hw_guard(src):
+    """True when a bench test mentions hardware it would need and has no capability check or skip."""
+    return bool(HW_WORDS.search(KV_DTYPE_STRING.sub("", src))) and not GUARD_WORDS.search(src)
 # Any spelling of a raw read: os.environ.get / os.getenv / os.environ[...], an aliased `_os`, and
 # `__import__("os").environ.get`; the 09-14 census missed the last two and left eight raw reads in the 0.29 tree.
 ENV_READ = re.compile(r"(?:os|__import__\(\s*[\"']os[\"']\s*\))\.(?:environ\.get|getenv|environ)\s*[\(\[]\s*[\"'](VLLM_[A-Z0-9_]+)")
@@ -151,12 +160,20 @@ def main():
     for l in open(os.path.join(HERE, "retracted.txt"), encoding="utf-8"):
         if l.strip() and not l.startswith("#"):
             phrases.append(l.split("\t")[0].strip())
+    # A patch's own "-" lines after its export marker are upstream text the patch deletes, not a claim of ours.
+    deleted_upstream = {}
+    for f, sec in patch_sections.items():
+        after = False
+        for p, l in sec:
+            after = after or l.startswith("--- exported from ")
+            if after and p == "+" and l.startswith("-") and not l.startswith("---"):
+                deleted_upstream.setdefault(f, set()).add(l)
     hits = []
     for ph in phrases:
         if ph.lower() in text_all.lower():
             hits.append(f"body/commit: '{ph}'")
         for f, lines in added_lines.items():
-            if any(ph.lower() in l.lower() for l in lines):
+            if any(ph.lower() in l.lower() for l in lines if l not in deleted_upstream.get(f, ())):
                 hits.append(f"{f}: '{ph}'")
     report("FAIL" if hits else "OK", "retracted", "; ".join(hits) if hits else f"{len(phrases)} retracted phrases absent")
 
@@ -164,9 +181,9 @@ def main():
     for f in files:
         if f.startswith("bench/test_") and f.endswith(".py"):
             src = head_tree(f)
-            if HW_WORDS.search(src) and not GUARD_WORDS.search(src):
+            if needs_hw_guard(src):
                 report("FAIL", "bench-guard", f"{f} needs hardware it does not guard for (no capability check or skip)")
-            elif HW_WORDS.search(src):
+            elif HW_WORDS.search(KV_DTYPE_STRING.sub("", src)):
                 report("OK", "bench-guard", f"{f} guards its hardware need")
 
     # 6. sibling launchers
