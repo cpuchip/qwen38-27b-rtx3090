@@ -8,10 +8,12 @@
 #    request; fp16 halves that AND halves the state traffic per decode step.
 #    That is what lets all 64 requests actually run at once (fp32: only 37).
 #    Perplexity is unchanged (8.045 vs 8.046 on our en/da/code check).
-#  - W4A16 on vLLM 0.34. Up to 0.33 this mode defaulted to int8 activations on
-#    the MLP GEMMs (W4A8 Marlin, roughly +35% aggregate on top of the state change
-#    for +2.2% perplexity); vLLM 0.34 removed that kernel path (vllm #65542), so
-#    INT8_ACT must stay empty (launcher_common.sh refuses anything else).
+#  - int8 activations on the MLP GEMMs (INT8_ACT=int8, INT8_LAYERS=mlp), as up to
+#    0.33. vLLM 0.34 removed Marlin's W4A8 path (vllm #65542); this pin runs it on
+#    compressed-tensors' W4A8 scheme with the Humming kernels (launcher_common.sh,
+#    qwen_int8_args). On a 3090 at 350 W, 64 concurrent, 128/512: 1,119 tok/s against
+#    790 at W4A16 (and 1,092 for 0.33's Marlin int8), for +1.04% perplexity
+#    (docs/vllm-0.34.md). INT8_ACT= turns it off.
 #  - --language-model-only skips the vision tower entirely (0.858 GiB on this
 #    checkpoint); VISION=1 keeps it for a client that sends images
 #  - expandable_segments is required: the DeltaNet prefill kernels allocate
@@ -152,11 +154,19 @@ else
   # (219,587 tokens with the tower), and holds at least the pool 0.28 had at 0.972.
   # A native RTX 4090 at 0.94 served the step with 26 MiB left on vLLM 0.31 and 0.32 (24,078 MiB usable) and 286 MiB
   # at 0.93, so it had its own 0.93 default until 0.34 made 0.93 every card's.
+  # At TP>=4 an unset GPU_UTIL means 0.90: 0.94 ran out of memory on the first batch (4x RTX 3090,
+  # 16 MiB free per card, #488) or in the JIT warmup (4x 3070M) on three TP=4 boxes, which all
+  # served at 0.88-0.90 (docs/reproductions/README.md). Not measured at TP=2, which serves at 0.94 on 0.31 (#164).
+  if [ -z "${GPU_UTIL:-}" ] && [ "$(qwen_tp_size)" -ge 4 ]; then
+    GPU_UTIL=0.90
+    echo "TP=$(qwen_tp_size): GPU_UTIL=0.90 (0.94 runs out of memory at TP=4; set it explicitly to override)"
+  fi
   GPU_UTIL=${GPU_UTIL:-0.93}
   KV_ARGS="--kv-cache-dtype fp8"
 fi
-# int8 activations: empty (W4A16) is the only value vLLM 0.34 serves; see above.
-INT8_ACT=${INT8_ACT-}
+# int8 activations on the MLP (W4A8 through Humming); INT8_ACT= for W4A16. See above. Left unset, a checkpoint the
+# int8 override does not fit serves W4A16 with a note (QWEN_INT8_DEFAULT); INT8_ACT=int8 set explicitly refuses it.
+if [ -z "${INT8_ACT+set}" ]; then INT8_ACT=int8 QWEN_INT8_DEFAULT=1; fi
 INT8_LAYERS=${INT8_LAYERS-mlp}
 
 # Prefix caching (PREFIX_CACHE=1, the default; 0 turns it off; qwen_prefix_cache passes the
@@ -225,11 +235,10 @@ fi
 # vLLM 0.28 refuses every KV connector under expandable_segments:True unless the cumem allocator is on: the VMM
 # allocator can move KV pages out from under the connector's pinned copies. On WSL2 the default above already
 # avoids it; on native it is the default, so the tier could not boot with the launcher's defaults (#95).
-case " ${EXTRA_ARGS:-} " in
-  *"--kv-offloading-size"*|*"--kv-transfer-config"*)
-    [ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ] && [ "$ALLOC_DEFAULT" = expandable_segments:True ] && echo "KV connector in EXTRA_ARGS: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False (vLLM rejects the connector under VMM; set it explicitly to override)"
-    ALLOC_DEFAULT=expandable_segments:False ;;
-esac
+if qwen_has_kv_connector; then
+  [ -z "${PYTORCH_CUDA_ALLOC_CONF:-}" ] && [ "$ALLOC_DEFAULT" = expandable_segments:True ] && echo "KV connector in EXTRA_ARGS: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False (vLLM rejects the connector under VMM; set it explicitly to override)"
+  ALLOC_DEFAULT=expandable_segments:False
+fi
 # vLLM's custom all-reduce exports its graph buffers over CUDA IPC
 # (`cudaIpcGetMemHandle`, csrc/custom_all_reduce.cuh:164) and an expandable
 # (VMM) segment has no handle to export, so at TP>1 with CUDA graphs capture
@@ -262,6 +271,7 @@ source "$REPO/resolve_api_key.sh" \
 resolve_vllm_key
 resolve_bind_host
 qwen_extensible_kv_args
+qwen_int8_args "$MODEL"
 
 qwen_exec venv/bin/vllm serve "$MODEL" \
   --served-model-name qwen3.8-27b \
@@ -281,4 +291,5 @@ qwen_exec venv/bin/vllm serve "$MODEL" \
   "${METRICS_ARGS[@]}" \
   "${TOOL_ARGS[@]}" \
   $EKV_ARGS \
+  "${INT8_ARGS[@]}" \
   ${EXTRA_ARGS}

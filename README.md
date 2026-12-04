@@ -218,7 +218,7 @@ hardware in it — check before you duplicate, and add to theirs if it matches:
 | **sm80** — A100, A30, CMP 170HX | Two owners are mid-bisect on a speculation fault that only their cards produce ([#98](https://github.com/syv-ai/HyperQwen/issues/98), [#72](https://github.com/syv-ai/HyperQwen/issues/72)). A third sm80 box would separate the card from the build. |
 | **Four Ampere cards** | Four sm120 cards are measured ([#105](https://github.com/syv-ai/HyperQwen/issues/105)); nobody has run four 3090s, and two of them already give *less* aggregate throughput than one ([#135](https://github.com/syv-ai/HyperQwen/issues/135)). |
 | **12 GB cards, on the harness** | Two 3060s do serve this model ([#68](https://github.com/syv-ai/HyperQwen/issues/68)), reported with their owners' own clients — so the numbers cannot be set against the rows above. A harness run on that pair is most of what decides whether smaller Qwen checkpoints are worth preparing. |
-| **vLLM 0.34.0** ([docs/vllm-0.34.md](docs/vllm-0.34.md): batch mode serves W4A16 on this pin; 0.33.0 in [docs/vllm-0.33.md](docs/vllm-0.33.md), 0.32.0 in [docs/vllm-0.32.md](docs/vllm-0.32.md), 0.31.0 in [docs/vllm-0.31.md](docs/vllm-0.31.md), 0.30.0 in [docs/vllm-0.30.md](docs/vllm-0.30.md), 0.29.0 in [docs/vllm-0.29.md](docs/vllm-0.29.md)) | The pin this branch carries, measured on a native 3090, a native 4090, and modified 22 GB 2080 Ti cards with the [Turing launcher](docs/turing.md); other cards remain missing datapoints. |
+| **vLLM 0.34.0** ([docs/vllm-0.34.md](docs/vllm-0.34.md): batch mode's int8 activations run on the Humming kernels on this pin; 0.33.0 in [docs/vllm-0.33.md](docs/vllm-0.33.md), 0.32.0 in [docs/vllm-0.32.md](docs/vllm-0.32.md), 0.31.0 in [docs/vllm-0.31.md](docs/vllm-0.31.md), 0.30.0 in [docs/vllm-0.30.md](docs/vllm-0.30.md), 0.29.0 in [docs/vllm-0.29.md](docs/vllm-0.29.md)) | The pin this branch carries, measured on a native 3090, a native 4090, and modified 22 GB 2080 Ti cards with the [Turing launcher](docs/turing.md); other cards remain missing datapoints. |
 
 **What you get:** the run published in
 [docs/reproductions/](docs/reproductions/README.md) with your raw output and
@@ -242,6 +242,7 @@ Everything that used to be in this README, in the folder it belongs to.
 |---|---|
 | [batch/](batch/) · [single-user/](single-user/) | The two serving modes: full benchmark tables, every env knob, systemd units. |
 | [docs/install.md](docs/install.md) | The bare-metal venv install, for when you are not using the container. |
+| [docs/debian-13-native.md](docs/debian-13-native.md) | Native Debian 13 install: managed Python, pip CUDA and a verified two-card TP=2 DFlash2 service; one-card example unverified. |
 | [docs/docker.md](docs/docker.md) | The container image, and an independent WSL2 reproduction. |
 | [docs/clients.md](docs/clients.md) | Pointing coding agents and OpenAI-protocol clients at the server. |
 | [docs/multi-gpu.md](docs/multi-gpu.md) | What transfers to a second card, and which tensor-parallel shapes this model allows. |
