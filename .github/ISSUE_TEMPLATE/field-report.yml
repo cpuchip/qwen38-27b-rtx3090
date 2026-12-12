@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        The protocol is in the README under
-        [Field tests](https://github.com/syv-ai/HyperQwen#field-tests-wanted).
+        The protocol is in
+        [docs/field-tests.md](https://github.com/syv-ai/HyperQwen/blob/main/docs/field-tests.md).
         Short version: start the server, run the harness **twice**, keep the
         second run, then check quality. Anything less than the full protocol is
         still worth posting — fill in what you have and say what you skipped.
@@ -64,7 +64,7 @@ body:
     attributes:
       label: Harness output — the second run
       description: |
-        The `ROW` lines from `bash bench/run_benchmarks.sh <mode>`. The first run
+        The `ROW` lines from `bash bench/run_benchmarks.sh <mode>`, run from `qwen3.8/`. The first run
         after a start includes JIT warmup and reads 30-50% low, so post the
         second. If you measured with your own client instead, say so here and
         give the prompt shape, output length and how you define tok/s — it will
@@ -77,14 +77,14 @@ body:
     attributes:
       label: Quality check
       description: |
-        With the server running, use
+        With the server running, use (from `qwen3.8/`)
         `docker compose exec single venv/bin/python bench/quality_battery.py mycard --gsm-only`
         (about 5 minutes). For a venv install use
         `venv/bin/python bench/quality_battery.py mycard --gsm-only`.
         Replace `mycard` with any label for this run, such as `rtx3090-250w`;
         it names the result file, not a model. Use your Compose service name
         if it is not `single`. Download the GSM8K data first using the
-        [README commands](https://github.com/syv-ai/HyperQwen#field-tests-wanted).
+        [field-test commands](https://github.com/syv-ai/HyperQwen/blob/main/docs/field-tests.md).
         A fast server that emits garbage is worth nothing, and a quantization
         or kernel bug on new hardware shows up here first. Every shipped config
         reads 95.0-96.5% on this harness.

@@ -1,0 +1,25 @@
+# build context = this directory (the Qwen3.8-27B track), minus everything that is local state
+.git
+venv
+hfvenv
+models
+.env
+api_key.txt
+*.log
+__pycache__
+**/__pycache__
+profiles
+bench/quality-data
+bench/results
+drafter/data
+drafter/runs
+marlin-tune/build
+marlin-tune/*.so
+marlin-tune/csrc*
+marlin-tune/cuda13-home
+# fa2/build.py run in place, instead of through fa2/install.sh
+fa2/build-*
+fa2/third_party
+fa2/python/**/*.so
+# the README film's renderer's npm tree is not needed at runtime
+bench/demo/node_modules

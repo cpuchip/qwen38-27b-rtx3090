@@ -98,9 +98,12 @@ def main():
             patch_sections[f] = [(l[0], l[1:]) for l in full[body_start:] if l[:1] in "+ "]
     head_tree = lambda path: run(["git", "-C", a.git, "show", f"{branch}:{path}"], check=False)
     text_all = body + "\n" + lead_commit
+    # syv-ai moved the Qwen3.8 track into qwen3.8/ (#509); paths below are read relative to the track.
+    T = "qwen3.8/" if head_tree("qwen3.8/patches/series").strip() else ""
+    rel = lambda f: f[len(T):] if T and f.startswith(T) else f
 
     # 1. counts in body/lead commit vs the patch files in the diff
-    patch_files = [f for f in files if f.startswith("patches/") and f.endswith(".patch")]
+    patch_files = [f for f in files if rel(f).startswith("patches/") and f.endswith(".patch")]
     claimed = re.findall(r"\b(\w+|\d+)\s+hunks?\b(?!-)", text_all, re.I)  # "hunk-body" is not a count
     words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
     claimed_n = sorted({words.get(c.lower(), int(c) if c.isdigit() else None) for c in claimed} - {None})
@@ -114,7 +117,7 @@ def main():
         report("OK", "counts", "no patch files in the diff")
 
     # 2. series line for every patch file in the diff
-    series = head_tree("patches/series")
+    series = head_tree(T + "patches/series")
     if patch_files:
         if not series.strip():
             report("FAIL", "series", "patches/series is absent at the head; main applies from it since #54 (rebase, then add the lines)")
@@ -130,7 +133,7 @@ def main():
     # skipped: track the patch's own "diff --git" / "--- a/" headers, added or context, while walking it.
     reads = set()
     for f, lines in added_lines.items():
-        if not (f.endswith(".patch") or f.startswith("kvarn/files/")):
+        if not (f.endswith(".patch") or rel(f).startswith("kvarn/files/")):
             continue
         in_envs = f.endswith("envs.py")
         for sign, l in patch_sections.get(f, [("+", l) for l in lines]):
@@ -147,7 +150,7 @@ def main():
     if reads:
         all_patches = git(["ls-tree", "-r", "--name-only", branch, "--", "patches"], a.git).split()
         envs_text = "\n".join(head_tree(p) for p in all_patches if p.endswith(".patch"))
-        envs_text += head_tree("kvarn/kvarn-0.29.0.patch") + head_tree("kvarn/kvarn-0.28.0.patch")
+        envs_text += head_tree(T + "kvarn/kvarn-0.29.0.patch") + head_tree(T + "kvarn/kvarn-0.28.0.patch")
         unregistered = sorted(k for k in reads if not re.search(rf"^\+.*[\"']{k}[\"']\s*:\s*lambda|^\+\s*{k}\s*:", envs_text, re.M))
         report("FAIL", "env-registration",
                f"knobs read with os.environ in vLLM code (read them through envs.<NAME>): {sorted(reads)}"
@@ -179,7 +182,7 @@ def main():
 
     # 5. bench guards
     for f in files:
-        if f.startswith("bench/test_") and f.endswith(".py"):
+        if rel(f).startswith("bench/test_") and f.endswith(".py"):
             src = head_tree(f)
             if needs_hw_guard(src):
                 report("FAIL", "bench-guard", f"{f} needs hardware it does not guard for (no capability check or skip)")
@@ -187,13 +190,13 @@ def main():
                 report("OK", "bench-guard", f"{f} guards its hardware need")
 
     # 6. sibling launchers
-    touched = [f for f in files if f in LAUNCHERS]
+    touched = [f for f in files if rel(f) in LAUNCHERS]
     for f in touched:
         keys = [l.strip() for l in added_lines[f] if len(l.strip()) > 30 and re.search(r"(export |echo |ALLOC_DEFAULT|EXTRA_ARGS)", l)]
         for sib in LAUNCHERS:
-            if sib == f:
+            if sib == rel(f):
                 continue
-            sib_src = head_tree(sib)
+            sib_src = head_tree(T + sib)
             missing = [k for k in keys if k not in sib_src]
             if missing:
                 report("WARN", "siblings", f"{f} gained {len(keys)} launcher line(s); {len(missing)} absent from {sib}, e.g. '{missing[0][:70]}'")
@@ -245,7 +248,7 @@ def main():
     if a.pristine:
         tmp = run(["git", "-C", a.git, "worktree", "add", "--detach", os.path.join(os.path.dirname(a.pristine), "gate-head"), branch], check=False)
         wt = os.path.join(os.path.dirname(a.pristine), "gate-head")
-        p = subprocess.run(["bash", "patches/check_vllm_series.sh", os.path.join(a.pristine, "vllm")], cwd=wt, capture_output=True, text=True)
+        p = subprocess.run(["bash", "patches/check_vllm_series.sh", os.path.join(a.pristine, "vllm")], cwd=os.path.join(wt, T), capture_output=True, text=True)
         report("OK" if p.returncode == 0 else "FAIL", "integrity", (p.stdout.strip().splitlines() or ["(no output)"])[-1])
         run(["git", "-C", a.git, "worktree", "remove", "--force", wt], check=False)
 

@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Every job here checks the Qwen3.8-27B track, so its steps run in that track's directory.
+defaults:
+  run:
+    working-directory: qwen3.8
+
 jobs:
   model-verification:
     runs-on: ubuntu-latest
@@ -19,6 +24,8 @@ jobs:
           python-version: '3.12'
       - name: Check model verification and selection without a GPU
         run: python bench/test_model_verification.py
+      - name: Check Qwen4 W4 calibration against a token-limited collector fixture
+        run: python bench/test_qwen4_w4_calibrate.py
       - name: Check request metrics with and without speculative decoding
         run: python bench/test_request_metrics.py
       - name: Check Turing auto-TP uses CUDA-visible devices
@@ -79,6 +86,8 @@ jobs:
         run: bash bench/test_alt_wsl_gpu_util.sh
       - name: Check every launcher turns vLLM 0.34's extensible KV cache off unless EXTRA_ARGS names it, and batch's fp8 GPU_UTIL is 0.93
         run: bash bench/test_extensible_kv_default.sh
+      - name: Check the single-user launchers default the GDN state to bfloat16 (float16 under --dtype float16), and batch keeps float16
+        run: bash bench/test_ssm_dtype_default.sh
       - name: Check the extensible KV stress report distinguishes unavailable telemetry from zero
         run: python bench/test_ekv_stress.py
       - name: Check Vision limits, tower offload and boolean controls in every launcher without a GPU
@@ -199,7 +208,7 @@ jobs:
           fetch-depth: 1
 
       - name: Validate patch series with git apply
-        run: bash patches/check_vllm_series.sh .ci/vllm/vllm
+        run: bash patches/check_vllm_series.sh ../.ci/vllm/vllm
 
   prepare-crash:
     runs-on: ubuntu-latest

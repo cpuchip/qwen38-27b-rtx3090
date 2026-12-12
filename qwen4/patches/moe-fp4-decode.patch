@@ -1,0 +1,449 @@
+Decode-sized NVFP4 MoE (<= HQ_MOE_FP4_MAXR routed rows, default 8, i.e. one token x top-8) runs as two Triton
+kernels that read the Marlin-packed NVFP4 experts directly, with no align, sort or moe_sum:
+
+- w13: one CTA per (route, 64-column tile, K split) decodes the FP4 pairs and S0E5M3 group scales. A split
+  semaphore makes the last CTA apply silu(gate) * up in fp32.
+- w2: per (route, 64-column tile). The last of the top-k contributors for a token sums them in a fixed order and
+  writes bf16, so the result is deterministic.
+
+At M=1 on a 3090 the no-spec decode step's GPU time drops from 5.76 to 5.51 ms. At M=3 (MTP verify) Marlin's
+expert dedup wins, so larger batches keep Marlin.
+
+Kind: feature
+What: two-kernel NVFP4 MoE for single-token decode on Marlin-packed experts (`HQ_MOE_FP4`)
+Upstream: none
+Cut-against: 0.35.0rc1.dev241+g3a3294feb (nightly wheel) + vllm #71659 at 90d317c06
+Retires-when: upstreamed
+
+--- exported from b3efa8446 (moe-fp4-decode); regenerate with scripts/export-patch.sh, do not edit ---
+
+diff --git a/model_executor/layers/fused_moe/experts/marlin_moe.py b/model_executor/layers/fused_moe/experts/marlin_moe.py
+index cb5d8d298..6561c8f71 100644
+--- a/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Fused MoE utilities for GPTQ."""
+ 
++import os
+ import math
+ from collections.abc import Callable
+ from typing import TYPE_CHECKING
+@@ -519,6 +520,10 @@
+     return output
+ 
+ 
++_HQ_MOE_FP4 = os.environ.get("HQ_MOE_FP4", "1") == "1"
++_HQ_MOE_FP4_MAXR = int(os.environ.get("HQ_MOE_FP4_MAXR", "8"))
++
++
+ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
+     def __init__(
+         self,
+@@ -746,6 +751,14 @@
+         hidden_states = self._maybe_emulate_act_quant(hidden_states)
+         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
+         ctx = self._lora_context
++        if (_HQ_MOE_FP4 and ctx is None and not hooked and not apply_router_weight_on_input
++                and expert_map is None and topk_ids.numel() <= _HQ_MOE_FP4_MAXR):
++            from vllm.model_executor.layers.fused_moe import hq_moe_v4
++            if hq_moe_v4.eligible(self, hidden_states, activation, output):
++                hq_moe_v4.moe_v4(hidden_states, w1, w2, self.w1_scale, self.w2_scale, self.g1_alphas,
++                                 self.g2_alphas, topk_weights, topk_ids, out=output,
++                                 **hq_moe_v4.launch_cfg(topk_ids.numel()))
++                return
+         if hooked and (apply_router_weight_on_input or ctx is not None):
+             raise NotImplementedError(
+                 "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
+diff --git a/model_executor/layers/fused_moe/hq_moe_v4.py b/model_executor/layers/fused_moe/hq_moe_v4.py
+new file mode 100644
+index 000000000..0b8bd3560
+--- /dev/null
++++ b/model_executor/layers/fused_moe/hq_moe_v4.py
+@@ -0,0 +1,386 @@
++"""NVFP4 MoE for small decode batches (<= 32 routed rows), reading vLLM's Marlin-repacked expert weights in place.
++
++Marlin layout (vllm marlin_utils / marlin_utils_fp4), per expert, for a [K, N] matrix:
++  weight  int32 [K/16, N*16/8]: row kt holds the 16 k-rows of tile kt; each 64-column group is 1024 nibbles in Marlin's
++          permuted order (get_weight_perm(4)), 8 nibbles per word, raw E2M1 codes.
++  scales  fp8 [K/16, N]: one scale per 16 k (= per kt row) and column, columns permuted in 64-groups (scale_perm) and
++          4-groups ([0, 2, 1, 3]); each byte b is the S0E5M3 form of h = scale * sf * 2^7: fp16 bits = b << 7.
++  global  [E]: g * 2^(bias - 7) / sf with bias 126 for bf16, so real = e2m1 * h * global * 2^-126.
++The kernels address the weight nibbles by that layout directly. The scale columns go through a map that is computed
++by running vLLM's own permutation code on an index tensor (_scale_cols).
++
++moe_v4 is two launches:
++  w13  one CTA per (route, 64-column tile, K split). Two nibbles that share a 16-bit half are decoded as a pair
++       (_pair). The partials are fp32; the last CTA of a (route, tile) sums the splits in a fixed order, applies the
++       expert's global scale and writes silu(gate) * up. Its semaphore is reset by that CTA, so a CUDA graph replay
++       starts from zero.
++  w2   one CTA per (route, 64-column output tile, split of the N reduction). The last of the topk * SPLIT
++       contributors of a (token, tile) sums them in a fixed order and writes the token's row, so the result does not
++       depend on which CTA finishes last.
++"""
++import dataclasses
++import functools
++
++import numpy as np
++import torch
++
++from vllm.logger import init_logger
++from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++from vllm.scalar_type import scalar_types
++from vllm.triton_utils import tl, triton
++
++logger = init_logger(__name__)
++
++
++@functools.lru_cache(maxsize=None)
++def _scale_cols(device_index: int) -> torch.Tensor:
++    """int32 [64] on the card: the position of a column's scale inside its 64-column group."""
++    from vllm.model_executor.layers.quantization.utils.marlin_utils import get_scale_perms
++
++    # position c in a 64-group holds column scale_perm[c] (marlin_permute_scales), then the [0,2,1,3] swizzle:
++    # position c' holds the element at (c'//4)*4 + [0,2,1,3][c'%4]
++    scale_perm, _ = get_scale_perms()
++    sp = np.asarray(scale_perm)
++    sw = np.array([0, 2, 1, 3])
++    cpos = np.arange(64)
++    holds = sp[(cpos // 4) * 4 + sw[cpos % 4]]  # column held at position c'
++    sinv = np.empty(64, dtype=np.int32)
++    sinv[holds] = cpos                          # column -> position
++    return torch.from_numpy(sinv).to(torch.device("cuda", device_index))
++
++
++@triton.jit
++def _s0e5m3(b):
++    b = b.to(tl.int32) & 0xFF
++    bits = (b << 7).to(tl.int16)
++    return bits.to(tl.float16, bitcast=True).to(tl.float32)
++
++
++@triton.jit
++def _scale_maps(scol_ptr):
++    col = tl.arange(0, 8)[:, None]
++    j = tl.arange(0, 4)[None, :]
++    sc0 = tl.load(scol_ptr + 16 * j + col)
++    sc1 = tl.load(scol_ptr + 16 * j + col + 8)
++    return sc0, sc1
++
++
++@triton.jit
++def _pair(w, SH: tl.constexpr):
++    """Nibbles at bits SH (lo half) and SH + 16 (hi half) -> two fp32 = e2m1 * 2^-14."""
++    if SH <= 9:
++        mag = (w << (9 - SH)) & 0x0E000E00
++    else:
++        mag = (w >> (SH - 9)) & 0x0E000E00
++    if SH <= 12:
++        sgn = (w << (12 - SH)) & -2147450880
++    else:
++        sgn = (w >> (SH - 12)) & -2147450880
++    h2 = mag | sgn
++    lo = h2.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
++    hi = (h2 >> 16).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32)
++    return lo, hi
++
++
++@triton.jit
++def _consume(w, s0, s1, x_ptr, kt, acc0, acc1, KT: tl.constexpr):
++    ar4 = tl.arange(0, 4)
++    p0 = tl.zeros([KT, 8, 4, 4], tl.float32)
++    p1 = tl.zeros([KT, 8, 4, 4], tl.float32)
++    for rhi in tl.static_range(2):
++        # k = 2a + h + 8 rhi; x for h = 0 and h = 1
++        xb0 = tl.load(x_ptr + kt[:, None] * 16 + 2 * ar4[None, :] + 8 * rhi).to(tl.float32)[:, None, :, None]
++        xb1 = tl.load(x_ptr + kt[:, None] * 16 + 2 * ar4[None, :] + 1 + 8 * rhi).to(tl.float32)[:, None, :, None]
++        # nibble n = 4h + 2b + rhi at bits 4n; (h=0, h=1) share the 16-bit half offset -> one pair decode per (b, rhi)
++        lo, hi = _pair(w, 4 * rhi)          # b = 0
++        p0 += lo * xb0 + hi * xb1
++        lo, hi = _pair(w, 4 * (2 + rhi))    # b = 1
++        p1 += lo * xb0 + hi * xb1
++    acc0 += p0 * _s0e5m3(s0)[:, :, None, :]
++    acc1 += p1 * _s0e5m3(s1)[:, :, None, :]
++    return acc0, acc1
++
++
++@triton.jit
++def _ld(w_ptr, s_ptr, row_words, s_row, kt, col_group, woff, sc0, sc1):
++    w = tl.load(w_ptr + kt[:, None, None, None] * row_words + col_group * 128 + woff[None, :, :, :])
++    sb = s_ptr + kt[:, None, None] * s_row + col_group * 64
++    return w, tl.load(sb + sc0[None, :, :]), tl.load(sb + sc1[None, :, :])
++
++
++@triton.jit
++def _w13v4_kernel(x_ptr, w_ptr, s_ptr, gs_ptr, ids_ptr, act_ptr, ws_ptr, cnt_ptr, scol_ptr,
++                  topk, n_half, K, row_words, s_row, esw, ess,
++                  SPLIT: tl.constexpr, KT: tl.constexpr):
++    r = tl.program_id(0)
++    g = tl.program_id(1)
++    sp = tl.program_id(2)
++    e = tl.load(ids_ptr + r)
++    n_tiles = n_half // 64
++    if e < 0:
++        return
++    sc0, sc1 = _scale_maps(scol_ptr)
++    col = tl.arange(0, 8)[:, None, None]
++    a = tl.arange(0, 4)[None, :, None]
++    j = tl.arange(0, 4)[None, None, :]
++    woff = (col * 4 + a) * 4 + j
++    per = (K // 16) // SPLIT
++    kt0 = sp * per
++    wp = w_ptr + e.to(tl.int64) * esw
++    spp = s_ptr + e.to(tl.int64) * ess
++    xp = x_ptr + (r // topk).to(tl.int64) * K
++    ag0 = tl.zeros([KT, 8, 4, 4], tl.float32)
++    ag1 = tl.zeros([KT, 8, 4, 4], tl.float32)
++    au0 = tl.zeros([KT, 8, 4, 4], tl.float32)
++    au1 = tl.zeros([KT, 8, 4, 4], tl.float32)
++    arK = tl.arange(0, KT)
++    for i in range(0, per, KT):
++        ktc = kt0 + i + arK
++        wg, sg0, sg1 = _ld(wp, spp, row_words, s_row, ktc, g, woff, sc0, sc1)
++        wu, su0, su1 = _ld(wp, spp, row_words, s_row, ktc, g + n_tiles, woff, sc0, sc1)
++        ag0, ag1 = _consume(wg, sg0, sg1, xp, ktc, ag0, ag1, KT)
++        au0, au1 = _consume(wu, su0, su1, xp, ktc, au0, au1, KT)
++    g0 = tl.sum(tl.sum(ag0, 0), 1)
++    g1 = tl.sum(tl.sum(ag1, 0), 1)
++    u0 = tl.sum(tl.sum(au0, 0), 1)
++    u1 = tl.sum(tl.sum(au1, 0), 1)
++    cc = tl.arange(0, 8)[:, None]
++    jj = tl.arange(0, 4)[None, :]
++    q = cc * 4 + jj
++    o0 = g * 64 + 16 * jj + cc
++    slot = r * n_tiles + g
++    done = SPLIT == 1
++    if SPLIT > 1:
++        base = ws_ptr + (slot * SPLIT + sp).to(tl.int64) * 128
++        tl.store(base + q, g0)
++        tl.store(base + 32 + q, g1)
++        tl.store(base + 64 + q, u0)
++        tl.store(base + 96 + q, u1)
++        old = tl.atomic_add(cnt_ptr + slot, 1, sem="acq_rel")
++        done = old == SPLIT - 1
++        if done:
++            g0 = tl.zeros([8, 4], tl.float32)
++            g1 = tl.zeros([8, 4], tl.float32)
++            u0 = tl.zeros([8, 4], tl.float32)
++            u1 = tl.zeros([8, 4], tl.float32)
++            for s_ in range(SPLIT):
++                b2 = ws_ptr + (slot * SPLIT + s_).to(tl.int64) * 128
++                g0 += tl.load(b2 + q, cache_modifier=".cg")
++                g1 += tl.load(b2 + 32 + q, cache_modifier=".cg")
++                u0 += tl.load(b2 + 64 + q, cache_modifier=".cg")
++                u1 += tl.load(b2 + 96 + q, cache_modifier=".cg")
++            tl.store(cnt_ptr + slot, 0)
++    if done:
++        gsc = tl.load(gs_ptr + e)
++        g0 = g0 * gsc
++        g1 = g1 * gsc
++        u0 = u0 * gsc
++        u1 = u1 * gsc
++        ap = act_ptr + r.to(tl.int64) * n_half
++        tl.store(ap + o0, ((g0 / (1.0 + tl.exp(-g0))) * u0).to(act_ptr.dtype.element_ty))
++        tl.store(ap + o0 + 8, ((g1 / (1.0 + tl.exp(-g1))) * u1).to(act_ptr.dtype.element_ty))
++
++
++@triton.jit
++def _w2v4_kernel(act_ptr, w_ptr, s_ptr, gs_ptr, ids_ptr, tw_ptr, ws2_ptr, cnt_ptr, out_ptr, scol_ptr,
++                 topk, K, N, row_words, s_row, esw, ess,
++                 KT: tl.constexpr, SPLIT: tl.constexpr):
++    """One CTA per (route, 64-col output tile, K split of the N=512 reduction). Partials go to ws2[split, route, K];
++    the last of the topk * SPLIT contributors of a (token, tile) sums them in a fixed order and writes bf16 out."""
++    r = tl.program_id(0)
++    g = tl.program_id(1)
++    sp = tl.program_id(2)
++    e = tl.load(ids_ptr + r)
++    tok = r // topk
++    cc = tl.arange(0, 8)[:, None]
++    jj = tl.arange(0, 4)[None, :]
++    o0 = g * 64 + 16 * jj + cc
++    R = tl.num_programs(0)
++    wsp = ws2_ptr + (sp * R + r).to(tl.int64) * K + o0
++    if e >= 0:
++        sc0, sc1 = _scale_maps(scol_ptr)
++        col = tl.arange(0, 8)[:, None, None]
++        a = tl.arange(0, 4)[None, :, None]
++        j = tl.arange(0, 4)[None, None, :]
++        woff = (col * 4 + a) * 4 + j
++        per = (N // 16) // SPLIT
++        kt0 = sp * per
++        wp = w_ptr + e.to(tl.int64) * esw
++        spp = s_ptr + e.to(tl.int64) * ess
++        xp = act_ptr + r.to(tl.int64) * N
++        acc0 = tl.zeros([KT, 8, 4, 4], tl.float32)
++        acc1 = tl.zeros([KT, 8, 4, 4], tl.float32)
++        arK = tl.arange(0, KT)
++        for i in range(0, per, KT):
++            ktc = kt0 + i + arK
++            w, s0, s1 = _ld(wp, spp, row_words, s_row, ktc, g, woff, sc0, sc1)
++            acc0, acc1 = _consume(w, s0, s1, xp, ktc, acc0, acc1, KT)
++        f = tl.load(gs_ptr + e) * tl.load(tw_ptr + r)
++        tl.store(wsp, tl.sum(tl.sum(acc0, 0), 1) * f)
++        tl.store(wsp + 8, tl.sum(tl.sum(acc1, 0), 1) * f)
++    else:
++        z = tl.zeros([8, 4], tl.float32)
++        tl.store(wsp, z)
++        tl.store(wsp + 8, z)
++    KTL = K // 64
++    old = tl.atomic_add(cnt_ptr + tok * KTL + g, 1, sem="acq_rel")
++    if old == topk * SPLIT - 1:
++        s0_ = tl.zeros([8, 4], tl.float32)
++        s1_ = tl.zeros([8, 4], tl.float32)
++        for q in range(topk * SPLIT):
++            pp = ws2_ptr + ((q % SPLIT) * R + tok * topk + q // SPLIT).to(tl.int64) * K + o0
++            s0_ += tl.load(pp, cache_modifier=".cg")
++            s1_ += tl.load(pp + 8, cache_modifier=".cg")
++        op = out_ptr + tok.to(tl.int64) * K + o0
++        tl.store(op, s0_.to(out_ptr.dtype.element_ty))
++        tl.store(op + 8, s1_.to(out_ptr.dtype.element_ty))
++        tl.store(cnt_ptr + tok * KTL + g, 0)
++
++
++_BUF: dict = {}
++_GS: dict = {}
++
++
++def _gscale(gs):
++    key = (gs.data_ptr(), gs.numel())
++    v = _GS.get(key)
++    if v is None or v[0] is not gs:
++        v = (gs, (gs.float() * (2.0 ** -112)).contiguous())   # keep gs alive so its address is never reused
++        _GS[key] = v
++    return v[1]
++
++
++def launch_cfg(r: int) -> dict:
++    """moe_v4's launch arguments for r routed rows, tuned on RTX 3090 (w13 split/kt/warps, w2 split/kt/warps)."""
++    if r <= 8:
++        return dict(split13=8, kt13=4, nw13=2, split2=1, kt2=8, nw2=2)
++    if r <= 16:
++        return dict(split13=4, kt13=4, nw13=2, split2=1, kt2=8, nw2=4)
++    return dict(split13=2, kt13=4, nw13=2, split2=1, kt2=4, nw2=2)
++
++
++def _plain_act(cfg) -> bool:
++    if cfg is None:
++        return True
++    try:
++        d = dataclasses.asdict(cfg)
++    except TypeError:
++        return False
++    return d == dict(clamp_limit=None, alpha=1.0, beta=0.0, activation_situ_beta=None,
++                     activation_situ_linear_beta=None)
++
++
++_LOGGED = [False]
++
++
++def eligible(experts, hs, activation, output) -> bool:
++    """Whether a call of a Marlin experts module is one moe_v4 computes: NVFP4 weights with their global scales and
++    no bias, zero point or emulated activation quantization, plain SiLU, contiguous bf16 rows of width 2048. The
++    first call logs the answer."""
++    ok = (experts.quant_type_id == scalar_types.float4_e2m1f.id and experts.g1_alphas is not None
++          and experts.g2_alphas is not None and experts.w1_bias is None and experts.w2_bias is None
++          and experts.w1_zp is None and experts.w2_zp is None and not experts.emulate_mxfp8_activations
++          and activation == MoEActivation.SILU and _plain_act(experts.activation_config)
++          and hs.dtype == torch.bfloat16 and hs.dim() == 2 and hs.shape[1] == 2048 and hs.is_contiguous()
++          and output.is_contiguous() and output.dtype == hs.dtype)
++    if not _LOGGED[0]:
++        _LOGGED[0] = True
++        logger.info("HQ_MOE_FP4 fast path %s (quant %s act %s act_cfg %s dtype %s shape %s)",
++                    "ON" if ok else "OFF", experts.quant_type_id, activation, experts.activation_config,
++                    hs.dtype, tuple(hs.shape))
++    return ok
++
++
++def moe_v4(x, w1, w2, s1, s2, gs1, gs2, tw, ids, split13=8, kt13=4, nw13=2, split2=1, kt2=8, nw2=4, out=None):
++    """Two-launch NVFP4 MoE for <= 32 routes: returns sum_j tw_j * expert_j(x) as [M, K] in x.dtype."""
++    M, K = x.shape
++    topk = ids.shape[1]
++    R = M * topk
++    N = s1.shape[2] // 2
++    dev = x.device
++    scol = _scale_cols(dev.index or 0)
++    key = (dev, N, K)
++    b = _BUF.get(key)
++    if b is None:
++        b = dict(act=torch.empty(32, N, dtype=torch.float32, device=dev),
++                 ws13=torch.empty(32 * (N // 64) * 16 * 128, dtype=torch.float32, device=dev),
++                 ws2=torch.empty(4 * 32 * K, dtype=torch.float32, device=dev),
++                 cnt13=torch.zeros(32 * (N // 64), dtype=torch.int32, device=dev),
++                 cnt2=torch.zeros(32 * (K // 64), dtype=torch.int32, device=dev))
++        _BUF[key] = b
++    assert R <= 32 and split2 <= 4 and (K // 16) % (split13 * kt13) == 0 and (N // 16) % (split2 * kt2) == 0
++    idf = ids.reshape(-1)
++    if idf.dtype != torch.int32:
++        idf = idf.to(torch.int32)
++    twf = tw.reshape(-1)
++    if twf.dtype != torch.float32:
++        twf = twf.float()
++    act = b["act"]
++    nt = N // 64
++    _w13v4_kernel[(R, nt, split13)](x, w1, s1.view(torch.uint8), _gscale(gs1), idf, act, b["ws13"], b["cnt13"], scol,
++                                    topk, N, K, w1.shape[2], s1.shape[2], w1.stride(0), s1.stride(0),
++                                    SPLIT=split13, KT=kt13, num_warps=nw13)
++    if out is None:
++        out = torch.empty(M, K, dtype=x.dtype, device=dev)
++    _w2v4_kernel[(R, K // 64, split2)](act, w2, s2.view(torch.uint8), _gscale(gs2), idf, twf, b["ws2"], b["cnt2"], out,
++                                       scol, topk, K, N, w2.shape[2], s2.shape[2], w2.stride(0), s2.stride(0),
++                                       KT=kt2, SPLIT=split2, num_warps=nw2)
++    return out
++
++
++if __name__ == "__main__":
++    # A random NVFP4 layer through vLLM's own Marlin repack: moe_v4 against the fp32 result of the raw codes, with
++    # every config the hook uses, and each call twice (the semaphores have to be back at zero).
++    from types import SimpleNamespace
++
++    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import prepare_moe_fp4_layer_for_marlin
++
++    torch.manual_seed(0)
++    E, K, N = 32, 2048, 512
++    dev = "cuda"
++
++    def rand_fp4(shape):  # random E2M1 codes packed 2 per byte (low nibble first)
++        codes = torch.randint(0, 16, shape, dtype=torch.uint8)
++        return (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(dev), codes
++
++    w13_q, w13_c = rand_fp4((E, 2 * N, K))
++    w2_q, w2_c = rand_fp4((E, K, N))
++    w13_s = (torch.rand(E, 2 * N, K // 16) * 0.5 + 0.05).to(torch.float8_e4m3fn).to(dev)
++    w2_s = (torch.rand(E, K, N // 16) * 0.5 + 0.05).to(torch.float8_e4m3fn).to(dev)
++    w13_g = (torch.rand(E) * 0.01 + 0.002).to(dev)
++    w2_g = (torch.rand(E) * 0.01 + 0.002).to(dev)
++
++    layer = torch.nn.Module()
++    for nm, t in (("w13_weight", w13_q), ("w2_weight", w2_q), ("w13_weight_scale", w13_s), ("w2_weight_scale", w2_s),
++                  ("w13_weight_scale_2", w13_g), ("w2_weight_scale_2", w2_g)):
++        layer.register_parameter(nm, torch.nn.Parameter(t.clone(), requires_grad=False))
++    layer.moe_config = SimpleNamespace(num_local_experts=E, hidden_dim=K, intermediate_size_per_partition=N)
++    layer.params_dtype = torch.bfloat16
++    prepare_moe_fp4_layer_for_marlin(layer)
++
++    lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
++    W13 = lut[w13_c.long()] * w13_s.float().cpu().repeat_interleave(16, -1) * w13_g.cpu()[:, None, None]
++    W2 = lut[w2_c.long()] * w2_s.float().cpu().repeat_interleave(16, -1) * w2_g.cpu()[:, None, None]
++    worst = 0.0
++    for M in (1, 2, 3, 4):
++        x = (torch.randn(M, K) * 0.5).to(torch.bfloat16).to(dev)
++        ids = torch.stack([torch.randperm(E)[:8] for _ in range(M)]).to(dev).int()
++        tw = torch.softmax(torch.randn(M, 8), -1).to(dev)
++        xr = x.float().cpu()
++        dense = torch.zeros(M, K)
++        for t in range(M):
++            for j in range(8):
++                e = int(ids[t, j])
++                h = W13[e] @ xr[t]
++                dense[t] += float(tw[t, j]) * (W2[e] @ (torch.nn.functional.silu(h[:N]) * h[N:]))
++        args = (x, layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale,
++                layer.w13_weight_scale_2, layer.w2_weight_scale_2, tw, ids)
++        cfg = launch_cfg(ids.numel())
++        out = moe_v4(*args, **cfg).float().cpu()
++        same = torch.equal(out, moe_v4(*args, **cfg).float().cpu())
++        err = float((out - dense).norm() / dense.norm())
++        worst = max(worst, err)
++        print(f"M={M} {cfg}: against fp32 {err:.2e}, a second call gives {'the same' if same else 'ANOTHER RESULT'}")
++        assert same
++    assert worst < 5e-3, worst
++    print("ok, worst", f"{worst:.2e}")

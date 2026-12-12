@@ -10,6 +10,8 @@
 
 
 The container image (same stack, frozen) and an independent WSL2 reproduction with its memory caveats.
+This page is about the Qwen3.8-27B image. The Qwen4 track needs a newer vLLM and has an image and a compose file
+of its own (`qwen4/Dockerfile`, `qwen4/docker-compose.yml`): [Qwen4 quick start](../qwen4/README.md#quick-start).
 
 [← back to the main README](../README.md)
 
@@ -25,7 +27,7 @@ configured as a runtime. The 250 W power limit is a host setting
 (`sudo nvidia-smi -pl 250`), the container cannot set it.
 
 ```bash
-git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen
+git clone https://github.com/syv-ai/HyperQwen && cd HyperQwen/qwen3.8
 cp .env.example .env                              # all knobs live in .env (gitignored)
 # PowerShell: Copy-Item .env.example .env
 echo "VLLM_API_KEY=$(openssl rand -hex 24)" >> .env   # skip only if the port stays on this machine (compose publishes on 127.0.0.1; add BIND=0.0.0.0 to serve other machines)
